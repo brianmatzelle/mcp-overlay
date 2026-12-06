@@ -12,7 +12,7 @@ The subprojects below are building blocks toward this unified goal, each contrib
 
 ## Repository Overview
 
-Monorepo containing six subprojects, each with its own CLAUDE.md for project-specific details:
+Monorepo containing six subprojects. `garvis/`, `mcp-app-sandbox/`, `manim-mcp/` and `vision-explorer2/` have their own CLAUDE.md; `xr-mcp-app/` and `vision-research-server/` are documented only here. `wiki/` holds longer-form docs (architecture, voice pipeline, WebXR rendering).
 
 - **`xr-mcp-app/`** — **[XR + MCP Integration]** The unified app. Renders MCP tool results as native 3D overlays in WebXR (Quest 3 AR), triggered exclusively by Garvis voice commands. Browser mode is a simple launcher (title + Enter AR button). React + Three.js + @react-three/xr frontend, voice connection to Garvis server.
 - **`garvis/`** — **[XR + Voice + Detection]** XR voice assistant for Meta Quest 3 / WebXR. Real-time bidirectional audio (Deepgram STT → Claude LLM → Eleven Labs TTS) over WebSocket, with YOLOv8 object detection and DeepFace face detection rendered as AR overlays. Python FastAPI + FastMCP backend, React + Three.js + WebXR frontend.
@@ -27,16 +27,25 @@ The integration app that composes capabilities from the other subprojects. Dual-
 
 ### Architecture
 ```
-App.tsx (useVoiceAssistant + useGazeAnchor for XR)
+App.tsx
 ├── Browser mode: title + "Enter AR" button (launcher only, no auto-loading)
 └── Canvas > XR
-      └── <XRScene />                 (3D — only renders in AR session)
-            ├── <Window> + <ChatWindow3D />        (draggable, visor-follow, left side)
-            ├── <Window> + <VoiceIndicator3D />    (draggable, visor-follow, bottom of FOV)
-            ├── <Window> + <SubwayArrivals3D />    (draggable, visor-follow, voice-triggered)
-            ├── <Window> + <CitiBikeStatus3D />    (draggable, visor-follow, voice-triggered)
-            └── <ObjectAnnotations3D />            (gaze-anchored, voice-triggered vision research)
+      └── <XRScene />   (all hooks live here: useVoiceAssistant, useGazeAnchor,
+            │            useXRCamera, useCameraFrameSender, useDetection)
+            ├── <Window> + <ChatWindow3D />        (visor-follow, left side)
+            ├── <Window> + <VoiceIndicator3D />    (bottom of FOV; title-bar actions: YOLO toggle, mute)
+            ├── <Window> + <SubwayArrivals3D />    (tool: subway-arrivals)
+            ├── <Window> + <CitiBikeStatus3D />    (tool: citibike-status)
+            ├── <Window> + <SportsSearch3D />      (tool: search-streams)
+            ├── <Window> + <VideoPlayer3D />       (tool: show-stream → stream_url, HLS)
+            ├── <DetectionOverlay3D />             (live YOLO boxes — continuous, not voice-triggered)
+            └── <ObjectAnnotations3D />            (tool: research-visible-objects, gaze-anchored)
 ```
+
+**Wiring a tool result to a panel touches three places**, and missing any one fails silently:
+1. `garvis/server/config.py` `MCP_SERVERS` — the bridge only discovers tools from servers listed here.
+2. `garvis/server/voice/pipeline.py` `_RENDERABLE_MCP_TOOLS` — an allowlist; a tool not in it is still called and spoken about, but its result is never sent to the client.
+3. `xr-mcp-app/src/App.tsx` `XRScene` — reads `voice.mcpToolResults['<tool-name>']` and renders the matching component.
 
 All XR panels are draggable, resizable `Window` components (ported from garvis `Window.tsx`). Users can grab the title bar to reposition any window in 3D space and use the resize handle to scale. Positions persist to localStorage. MCP tool results only appear when triggered by voice through Garvis — the app is voice-first.
 
@@ -51,6 +60,18 @@ User speaks → Mic (16kHz PCM) → WebSocket → Garvis server (port 8000)
 → Claude generates spoken response → ElevenLabs TTS → MP3 audio to client
 → Client renders: SubwayArrivals3D / CitiBikeStatus3D + ChatWindow3D + audio playback
 ```
+
+### Camera Frame Flow
+`useXRCamera().captureFrame` feeds two independent consumers, both served by the Garvis server:
+```
+useCameraFrameSender (1 fps) → WebSocket JSON {"type": "camera_frame", "frame": <base64 JPEG>}
+  → VoicePipeline._latest_frame
+  → injected as image_base64 when Claude calls research-visible-objects
+    (no frame yet → the tool returns "No camera frame available" without calling the vision server)
+
+useDetection (3 fps) → POST /detect (YOLO on Garvis, port 8000) → DetectionOverlay3D
+```
+`preAcquireCamera()` is called from an `xrStore` subscription at the moment the session is created: the Quest browser only hands out the passthrough camera during session init — before or after, `getUserMedia` returns the front camera.
 
 ### Gaze Anchoring (Vision Research)
 ```
@@ -79,7 +100,9 @@ If hit testing returns no results (empty space, unsupported device), falls back 
 Only `research-visible-objects` uses gaze anchoring. Other tool panels (subway, citibike, sports, video) remain in visor (HUD) mode. The `Window` component supports a `worldPosition` prop for future expansion to anchor other panels.
 
 ### Key Files
-- `xr-mcp-app/src/App.tsx` — Top-level: XR store, useVoiceAssistant (XR), useGazeAnchor, voice-only MCP panel layout
+- `xr-mcp-app/src/App.tsx` — Top-level: XR store + session features, `XRScene` (all hooks, per-tool result extraction, panel layout and visibility)
+- `xr-mcp-app/src/hooks/useXRCamera.ts` — Camera capture: tries WebXR raw camera access, falls back to getUserMedia; `preAcquireCamera()` for session-init timing
+- `xr-mcp-app/src/hooks/useCameraFrameSender.ts` / `useDetection.ts` — the two frame consumers (see Camera Frame Flow)
 - `xr-mcp-app/src/hooks/useVoiceAssistant.ts` — XR hook: bridges GarvisClient events → React state (messages, mcpToolResults map keyed by tool name, voice status)
 - `xr-mcp-app/src/hooks/useGazeAnchor.ts` — Continuous WebXR hit testing from viewer + gaze capture on speech onset. Provides `toolAnchors` (world positions keyed by tool name) and `consumeGaze()` to anchor tool results
 - `xr-mcp-app/src/voice/garvis-client.ts` — WebSocket voice client: mic capture, PCM streaming, TTS playback, MCP tool result handling
@@ -119,7 +142,7 @@ How each subproject contributes to the goal of AR-overlaid MCP App UIs. See each
 - **Python**: FastMCP (`@mcp.tool()`) with `mcp.http_app()` mounted on FastAPI at `/mcp`. Used by garvis, vision-research-server, crackstreams, manim-mcp.
 - **JS/TS**: `@modelcontextprotocol/sdk` `McpServer` + `StreamableHTTPServerTransport`. Used by mta-subway, citibike.
 - **Browser clients**: Lightweight JSON-RPC 2.0 over fetch with `mcp-session-id` header (no SDK dependency). See `mcp-app-sandbox/src/mcp.ts` and `xr-mcp-app/src/mcp.ts`.
-- **Garvis** acts as both MCP server (native tools) and MCP client (bridge to 4 external servers).
+- **Garvis** acts as both MCP server and MCP client, but its only native tool is `ping` (excluded from Claude). Every tool Claude can call in conversation comes through the bridge from the 4 external servers. The bridge connects once, at Garvis startup: a server that isn't up yet is logged (`Failed to connect to MCP server ...`) and skipped, and its tools stay missing until Garvis restarts. `run.sh` launches all five backends at once without waiting, so check Garvis's startup log for one `Connected to MCP server:` line per server.
 
 ## Quick Start Commands
 
@@ -128,6 +151,8 @@ How each subproject contributes to the goal of AR-overlaid MCP App UIs. See each
 ./run.sh                       # Start all 6 services, Ctrl+C stops all
 # MTA (3001) + Citibike (3002) + CrackStreams (3003) + Vision Research (3004) + Garvis (8000) + XR app (5174)
 ```
+
+`run.sh` installs nothing for Node. On a fresh checkout, first run `npm install` in `mcp-app-sandbox/mta-subway`, `mcp-app-sandbox/citibike` and `xr-mcp-app`. The three Python services install themselves on first start (`uv run` creates `.venv` from `uv.lock`); Garvis pulls torch + TensorFlow, so its first start is slow.
 
 ### Garvis (from `garvis/`)
 ```bash
@@ -202,15 +227,17 @@ cd backend && pip install -r requirements.txt && uvicorn main:app --reload --por
 
 | Project | Tests | Lint/Format |
 |---------|-------|-------------|
-| garvis/server | `uv run pytest` | — |
+| garvis/server | — (no tests, pytest not a dependency) | — |
 | garvis/xr-client | — | `npm run lint` (ESLint) |
-| manim-mcp/server | `uv run pytest` (or `uv run pytest -k test_name`) | `uv run ruff check .` + `uv run black .` |
+| manim-mcp/server | pytest is configured (`uv run pytest`, `-k test_name` for one) but no test files exist yet | `uv run ruff check .` + `uv run black .` |
 | manim-mcp/web-client | — | `npm run lint` (ESLint) |
-| vision-explorer2/frontend | `pnpm vitest run` | `pnpm lint` + `pnpm tsc --noEmit` |
-| vision-explorer2/backend | `python -m pytest tests/ -x` | `ruff check .` |
+| vision-explorer2/frontend | `pnpm vitest run` (single file: `pnpm vitest run src/lib/yolo.test.ts`) | `pnpm lint` + `pnpm tsc --noEmit` |
+| vision-explorer2/backend | — (no tests) | `ruff check .` |
 | xr-mcp-app | — | `npx tsc -b` (type check only) |
 | mcp-app-sandbox | — (none configured) | — (none configured) |
 | vision-research-server | — | — |
+
+The only test files in the repo are `vision-explorer2/frontend/src/lib/{yolo,tracker}.test.ts`. For everything on the XR path, verification means type-checking and running it on the headset.
 
 ## Coding Conventions
 
@@ -222,19 +249,21 @@ cd backend && pip install -r requirements.txt && uvicorn main:app --reload --por
 ## Environment Variables
 
 Each project requires its own `.env` file (gitignored). Key vars:
-- `ANTHROPIC_API_KEY` — Required by Garvis, Manim MCP, MCP App Sandbox, Vision Research, and Vision Explorer 2
+- `ANTHROPIC_API_KEY` — Required by Garvis, Manim MCP, MCP App Sandbox, Vision Research, and Vision Explorer 2. Nothing is shared: `garvis/server/.env` and `vision-research-server/.env` are separate files and both are needed for `./run.sh`. MCP App Sandbox reads it from the process environment, not a file.
+- `CLAUDE_MODEL` — Garvis only (default in `garvis/server/config.py`). The model ID is hard-coded separately in `vision-research-server/vision_llm.py`, `mcp-app-sandbox/server/api.ts` and `vision-explorer2/backend/vision_llm.py`, so changing models means editing all four.
 - `DEEPGRAM_API_KEY`, `ELEVENLABS_API_KEY` — Garvis only
 - Auth0, AWS, S3 vars — Manim MCP only (see `manim-mcp/server/.env` and `manim-mcp/web-client/.env.local.example`)
 
 ## Known Gotchas
 
-- **Python version constraints**: Garvis requires 3.11–3.13 (TensorFlow doesn't support 3.14). Vision-research-server supports 3.11–3.14. Manim MCP requires 3.12+. Use `uv python pin 3.13` if you hit TensorFlow errors.
+- **Python version constraints**: Garvis and vision-research-server both require 3.11–3.13 (`requires-python = ">=3.11,<3.14"`; TensorFlow doesn't support 3.14). CrackStreams and Manim MCP require 3.12+. `uv` picks a matching interpreter on its own, so a newer system Python is fine. Use `uv python pin 3.13` if you hit TensorFlow errors.
 - **Port 8000 conflict**: Garvis server and vision-explorer2 backend both default to port 8000 — cannot run simultaneously. `./run.sh` excludes vision-explorer2.
 - **HTTPS required for getUserMedia**: WebXR mic/camera access requires HTTPS. localhost is exempt. xr-mcp-app Vite config handles HTTPS for dev.
 - **Quest 3 ignores dom-overlay**: `dom-overlay` is a handheld AR feature. All XR UI must be Three.js 3D objects — no HTML overlays in immersive mode.
 - **No React StrictMode**: Removed from xr-mcp-app because StrictMode double-fires effects, creating duplicate WebSocket connections.
 - **YOLO model path** (vision-explorer2): ONNX model files must be in `public/models/`, not `src/` — Vite doesn't bundle them.
 - **Vision LLM JSON parsing**: Claude Vision sometimes wraps JSON responses in markdown code fences — strip before parsing.
+- **Vision research swallows API errors**: in `vision-research-server/server.py`, an enrichment that raises (bad key, unknown model ID, rate limit) is dropped from the `asyncio.gather` results, so the tool returns `"success": true, "count": 0` — indistinguishable from "YOLO saw objects but none survived". Check the server's log, not the tool result.
 - **Deepgram STT normalization**: Server normalizes "Jarvis"/"Travis" → "Garvis" in transcriptions.
 - **First detection request is slow**: YOLOv8 and DeepFace models download on first use.
 - **vision-explorer2 uses pnpm** (not npm like other Node.js projects in this repo).

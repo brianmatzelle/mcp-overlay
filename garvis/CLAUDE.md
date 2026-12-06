@@ -12,8 +12,8 @@ Garvis is an immersive AI voice assistant for Meta Quest 3 / WebXR. It uses real
 ```bash
 uv sync                                                        # Install dependencies
 uv run uvicorn main:app --host 0.0.0.0 --port 8000 --reload   # Run dev server
-uv run pytest                                                  # Run tests
 ```
+There are no tests (pytest is not a dependency).
 
 ### Client (TypeScript, in `xr-client/`)
 ```bash
@@ -46,14 +46,14 @@ The core real-time conversation loop lives in `VoicePipeline` (`pipeline.py`):
 1. Client sends PCM 16-bit 16kHz audio over WebSocket binary frames
 2. `DeepgramSTT` streams audio for transcription with VAD-based speech-end detection
 3. On speech end, transcript goes to `ClaudeLLM` (with conversation history + MCP tools)
-4. Claude may call tools (`SEARCH_CONTENT`, `SHOW_CONTENT`) — results can contain `[DISPLAY_STREAM:url]` markers
+4. Claude may call bridged MCP tools (`search-streams`, `show-stream`, `subway-arrivals`, ...) — results can contain `[DISPLAY_STREAM:url]` markers
 5. Response text streams to `ElevenLabsTTS`, which sends MP3 chunks back over WebSocket
 6. Stream URLs are extracted from tool results and sent as JSON `stream_url` messages
 
 WebSocket protocol: binary frames = audio; JSON frames = control messages (`start/stop/interrupt/config`), transcripts, status updates, stream URLs, errors.
 
 ### MCP Tools (`server/tools/`)
-Tools are registered with FastMCP and exposed at `/mcp`. `SEARCH_CONTENT` searches content providers, `SHOW_CONTENT` resolves a stream URL. The tool system is extensible via `providers/` (abstract `ContentProvider` base class with `search()` and `get_stream_info()`).
+The only native FastMCP tool is `ping` (exposed at `/mcp`, excluded from Claude). Everything Claude can call comes through `mcp_bridge.py`, which connects at startup to the external MCP servers listed in `config.py` `MCP_SERVERS` (MTA, Citibike, CrackStreams, Vision Research). The old `SEARCH_CONTENT` / `SHOW_CONTENT` tools and `providers/` directory moved to `../mcp-app-sandbox/crackstreams/` as `search-streams` / `show-stream`; `README.md` and `server/README.md` here still describe the old layout.
 
 ### Client State (`xr-client/src/ecs/`)
 Uses **Koota** entity-component-system for global state: `ChatHistory`, `VoiceState`, `ActiveVideo`, `VisorConfig` traits. The `useVoiceAssistant` hook bridges the WebSocket client (`garvis-client.ts`) to ECS state mutations.
