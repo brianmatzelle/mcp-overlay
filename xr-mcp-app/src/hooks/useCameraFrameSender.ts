@@ -1,11 +1,15 @@
 /**
  * useCameraFrameSender — sends camera frames to Garvis server at ~1fps.
  * Pattern: garvis/xr-client/src/hooks/useDetection.ts (interval-based capture loop).
+ *
+ * Each frame goes out with its id. The server echoes the id of the frame a vision tool used,
+ * so the result can be placed from where that frame was taken (useXRCamera().getFrame(id)).
  */
 
 import { useRef, useEffect } from 'react'
 import { useXR } from '@react-three/xr'
 import type { GarvisClient } from '../voice/garvis-client'
+import type { CapturedFrame, CaptureOptions } from './useXRCamera.ts'
 
 interface UseCameraFrameSenderOptions {
   /** Frames per second to send (default 1) */
@@ -13,7 +17,7 @@ interface UseCameraFrameSenderOptions {
 }
 
 export function useCameraFrameSender(
-  captureFrame: (quality?: number) => string | null,
+  captureFrame: (options?: CaptureOptions) => CapturedFrame | null,
   client: GarvisClient | null,
   isConnected: boolean,
   options: UseCameraFrameSenderOptions = {},
@@ -47,9 +51,9 @@ export function useCameraFrameSender(
       const c = clientRef.current
       if (!c || !c.isConnected()) return
 
-      const frame = captureFrameRef.current(0.6)
-      if (frame) {
-        c.sendControl('camera_frame', { frame })
+      const captured = captureFrameRef.current({ quality: 0.6 })
+      if (captured) {
+        c.sendControl('camera_frame', { frame: captured.base64, frame_id: captured.record.id })
       }
     }, intervalMs)
 

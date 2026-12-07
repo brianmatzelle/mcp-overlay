@@ -1,17 +1,26 @@
 /**
  * ObjectAnnotations3D — renders enriched object annotations in XR space.
- * Each detected object gets a mini card positioned at its bounding box location.
- * Uses pixelToPlane() mapping from XRCameraFeed and design tokens from design-system.
+ *
+ * When the camera frame the tool looked at is known and has a camera pose (see useXRCamera),
+ * each object gets a card floating just above the object itself: the card is placed along the
+ * camera ray through the top of the object's bounding box, at the object's measured distance,
+ * and turns to face the viewer.
+ *
+ * Without that, the older layouts remain: a small map of the image at the gaze anchor
+ * (`worldPosition`), or a head-locked plane with offsets tuned by hand for Quest 3.
  */
 
-import { useRef, useMemo } from 'react'
+import { useEffect, useRef, useMemo } from 'react'
 import { useFrame, useThree } from '@react-three/fiber'
 import { useXR } from '@react-three/xr'
 import { Text } from '@react-three/drei'
 import * as THREE from 'three'
 import { colors, typography, opacity, radii, createRoundedRectGeometry } from '../design-system.ts'
+import type { FrameRecord } from '../hooks/useXRCamera.ts'
+import { pixelToWorld } from '../passthrough/cameraModel.ts'
+import { measureBoxes } from '../passthrough/placement.ts'
 
-// Overlay positioning config — tuned for Quest 3 passthrough alignment
+// Head-locked plane used when the frame has no camera pose — tuned by hand for Quest 3
 // (same values as garvis XRCameraFeed)
 const OVERLAY_CONFIG = {
   distance: 0.6,
@@ -20,6 +29,18 @@ const OVERLAY_CONFIG = {
   planeHeight: 0.2,
   baseDistance: 0.18,
 }
+
+/** Card size (same units as the card geometry: metres at scale 1) */
+const CARD_WIDTH = 0.08
+const CARD_HEIGHT = 0.045
+
+/**
+ * A card placed on an object is scaled by distance / CARD_BASE_DISTANCE, so it always looks as big
+ * as a CARD_WIDTH-wide card held this far away (about 9 degrees wide).
+ */
+const CARD_BASE_DISTANCE = 0.5
+/** Gap between the top of the object's box and the bottom of its card, in card units */
+const CARD_GAP = 0.012
 
 interface ObjectBBox {
   x1: number
@@ -68,11 +89,9 @@ interface VisionResearchResult {
 interface ObjectAnnotations3DProps {
   /** Raw JSON string from tool result content[0].text */
   contentText: string | null
-  /** Projection matrix from Raw Camera Access (column-major 4x4) */
-  projectionMatrix?: Float32Array | null
-  /** Whether using Raw Camera Access or getUserMedia fallback */
-  isRawCameraAccess?: boolean
-  /** Fixed world-space anchor position (overrides camera-follow) */
+  /** The camera frame the tool looked at. With a camera pose, cards are placed on the objects themselves */
+  frame?: FrameRecord | null
+  /** Fixed world-space anchor position, used when `frame` has no pose (overrides camera-follow) */
   worldPosition?: THREE.Vector3
 }
 
@@ -104,7 +123,7 @@ function AnnotationCard({
   planeWidth: number
   planeHeight: number
 }) {
-  const { bbox, identification, enrichment } = obj
+  const { bbox } = obj
 
   // Card anchor: center of bounding box
   const bboxCenterX = (bbox.x1 + bbox.x2) / 2
@@ -119,9 +138,26 @@ function AnnotationCard({
   const cardX = anchor.x
   const cardY = top.y + cardOffsetY
 
-  // Card dimensions
-  const cardWidth = 0.08
-  const cardHeight = 0.045
+  return (
+    <group position={[cardX, cardY, 0.003]}>
+      <CardFace obj={obj} />
+
+      {/* Connector line from card to bbox center */}
+      <ConnectorLine
+        fromX={0}
+        fromY={-CARD_HEIGHT / 2}
+        toX={0}
+        toY={anchor.y - cardY}
+      />
+    </group>
+  )
+}
+
+/** The card itself, centred on its own origin: name, brand, price */
+function CardFace({ obj }: { obj: DetectedObject }) {
+  const { identification, enrichment } = obj
+  const cardWidth = CARD_WIDTH
+  const cardHeight = CARD_HEIGHT
 
   const name = identification?.name || obj.class
   const brand = identification?.brand
@@ -135,7 +171,7 @@ function AnnotationCard({
   )
 
   return (
-    <group position={[cardX, cardY, 0.003]}>
+    <>
       {/* Card background */}
       <mesh geometry={cardGeometry}>
         <meshBasicMaterial color={colors.bg.primary} transparent opacity={opacity.strong} />
@@ -186,14 +222,68 @@ function AnnotationCard({
           {priceText}
         </Text>
       )}
+    </>
+  )
+}
 
-      {/* Connector line from card to bbox center */}
-      <ConnectorLine
-        fromX={0}
-        fromY={-cardHeight / 2}
-        toX={0}
-        toY={anchor.y - cardY}
-      />
+interface PlacedCard {
+  obj: DetectedObject
+  /** Card centre in world space */
+  position: THREE.Vector3
+  scale: number
+  /** From the bottom of the card down to the middle of the object, in card units */
+  stemLength: number
+}
+
+/** Put each object's card just above the object in the room. Null when the frame has no camera pose. */
+function placeCards(data: VisionResearchResult, frame: FrameRecord | null | undefined): PlacedCard[] | null {
+  if (!data.image_size) return null
+  const measured = measureBoxes(data.objects.map((o) => o.bbox), data.image_size, frame)
+  if (!measured) return null
+  const { pose, sx, sy, depths } = measured
+
+  // "Up" in the image, as a direction in the room
+  const imageUp = new THREE.Vector3(0, -1, 0).applyQuaternion(pose.quaternion)
+
+  return data.objects.map((obj, i) => {
+    const { bbox } = obj
+    const depth = depths[i]
+    const scale = depth / CARD_BASE_DISTANCE
+    const u = ((bbox.x1 + bbox.x2) / 2) * sx
+    const top = pixelToWorld(pose, u, bbox.y1 * sy, depth, new THREE.Vector3())
+    const halfBoxHeight = ((((bbox.y2 - bbox.y1) / 2) * sy) / pose.fy) * depth
+    return {
+      obj,
+      position: top.addScaledVector(imageUp, (CARD_GAP + CARD_HEIGHT / 2) * scale),
+      scale,
+      stemLength: CARD_GAP + halfBoxHeight / scale,
+    }
+  })
+}
+
+const _viewerPosition = new THREE.Vector3()
+
+/** A card fixed above its object, always turned towards the viewer */
+function WorldAnnotationCard({ card }: { card: PlacedCard }) {
+  const { camera } = useThree()
+  const groupRef = useRef<THREE.Group>(null)
+
+  useFrame(() => {
+    if (!groupRef.current) return
+    camera.getWorldPosition(_viewerPosition)
+    groupRef.current.lookAt(_viewerPosition)
+  })
+
+  const stemEnd = -CARD_HEIGHT / 2 - card.stemLength
+  return (
+    <group ref={groupRef} position={card.position} scale={card.scale}>
+      <CardFace obj={card.obj} />
+      {/* Stem from the card down to the middle of the object, ending in a dot */}
+      <ConnectorLine fromX={0} fromY={-CARD_HEIGHT / 2} toX={0} toY={stemEnd} />
+      <mesh position={[0, stemEnd, 0]}>
+        <circleGeometry args={[0.0018, 16]} />
+        <meshBasicMaterial color={colors.accent.primary} />
+      </mesh>
     </group>
   )
 }
@@ -227,9 +317,7 @@ function ConnectorLine({
   )
 }
 
-export function ObjectAnnotations3D({
-  contentText, projectionMatrix, isRawCameraAccess, worldPosition,
-}: ObjectAnnotations3DProps) {
+export function ObjectAnnotations3D({ contentText, frame, worldPosition }: ObjectAnnotations3DProps) {
   const session = useXR((s) => s.session)
   const isPresenting = !!session
   const { camera } = useThree()
@@ -245,24 +333,34 @@ export function ObjectAnnotations3D({
     }
   }, [contentText])
 
-  // Calculate plane dimensions from image aspect ratio (or projection matrix)
-  const planeDimensions = useMemo(() => {
-    if (isRawCameraAccess && projectionMatrix && data?.image_size) {
-      // Compute exact plane dimensions from projection matrix intrinsics
-      const fx = projectionMatrix[0]
-      const fy = projectionMatrix[5]
-      const distance = OVERLAY_CONFIG.distance
-      return { width: (2 * distance) / fx, height: (2 * distance) / fy }
+  // With a camera pose for the frame: one card per object, placed in the room
+  const placedCards = useMemo(
+    () => (data?.success && data.objects.length > 0 ? placeCards(data, frame) : null),
+    [data, frame],
+  )
+
+  // One console line per result, to see on the headset which placement was used
+  useEffect(() => {
+    if (!data?.success || data.objects.length === 0) return
+    if (placedCards) {
+      const list = placedCards.map((c) => `${c.obj.identification?.name || c.obj.class} ${(c.scale * CARD_BASE_DISTANCE).toFixed(2)} m`)
+      console.log(`[Annotations] placed above the objects: ${list.join(', ')}${frame?.depth ? '' : ' (no depth map: distances are stand-ins)'}`)
+    } else {
+      console.log(`[Annotations] ${data.objects.length} objects, but no camera pose for that frame: using the gaze anchor`)
     }
+  }, [data, placedCards, frame])
+
+  // Calculate plane dimensions from image aspect ratio
+  const planeDimensions = useMemo(() => {
     if (data?.image_size) {
       const aspectRatio = data.image_size.width / data.image_size.height
       const height = OVERLAY_CONFIG.planeHeight
       return { width: height * aspectRatio, height }
     }
     return { width: 0.27, height: 0.2 }
-  }, [data?.image_size, isRawCameraAccess, projectionMatrix])
+  }, [data?.image_size])
 
-  // Position overlay: world-anchored or camera-follow
+  // Position the plane layouts: world-anchored or camera-follow (cards placed in the room position themselves)
   useFrame(() => {
     if (!groupRef.current || !isPresenting) return
 
@@ -283,34 +381,34 @@ export function ObjectAnnotations3D({
 
     const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(cameraQuat).normalize()
 
-    if (isRawCameraAccess && projectionMatrix) {
-      // Raw Camera Access: texture is aligned with XRView — no heuristic offsets needed
-      const position = cameraPosition.clone()
-        .add(forward.multiplyScalar(OVERLAY_CONFIG.distance))
+    // No camera pose and no gaze anchor: heuristic offsets, tuned by hand for the Quest 3 camera
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(cameraQuat).normalize()
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(cameraQuat).normalize()
 
-      groupRef.current.position.copy(position)
-      groupRef.current.quaternion.copy(cameraQuat)
-      groupRef.current.scale.setScalar(1)
-    } else {
-      // Fallback: use heuristic offsets for getUserMedia camera misalignment
-      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(cameraQuat).normalize()
-      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(cameraQuat).normalize()
+    const position = cameraPosition
+      .clone()
+      .add(forward.multiplyScalar(OVERLAY_CONFIG.distance))
+      .add(right.multiplyScalar(OVERLAY_CONFIG.xOffset))
+      .add(up.multiplyScalar(OVERLAY_CONFIG.yOffset))
 
-      const position = cameraPosition
-        .clone()
-        .add(forward.multiplyScalar(OVERLAY_CONFIG.distance))
-        .add(right.multiplyScalar(OVERLAY_CONFIG.xOffset))
-        .add(up.multiplyScalar(OVERLAY_CONFIG.yOffset))
+    groupRef.current.position.copy(position)
+    groupRef.current.quaternion.copy(cameraQuat)
 
-      groupRef.current.position.copy(position)
-      groupRef.current.quaternion.copy(cameraQuat)
-
-      const scale = OVERLAY_CONFIG.distance / OVERLAY_CONFIG.baseDistance
-      groupRef.current.scale.setScalar(scale)
-    }
+    const scale = OVERLAY_CONFIG.distance / OVERLAY_CONFIG.baseDistance
+    groupRef.current.scale.setScalar(scale)
   })
 
   if (!isPresenting || !data || !data.success || data.objects.length === 0) return null
+
+  if (placedCards) {
+    return (
+      <>
+        {placedCards.map((card) => (
+          <WorldAnnotationCard key={`obj-${card.obj.id}-${card.obj.bbox.x1}-${card.obj.bbox.y1}`} card={card} />
+        ))}
+      </>
+    )
+  }
 
   return (
     <group ref={groupRef}>

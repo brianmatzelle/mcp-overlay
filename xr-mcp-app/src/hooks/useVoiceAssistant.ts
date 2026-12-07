@@ -16,6 +16,8 @@ export interface VoiceMessage {
 export interface MCPToolResult {
   toolName: string
   content: MCPToolResultContent[]
+  /** Id of the camera frame the tool looked at (see useCameraFrameSender), if any */
+  frameId?: number
 }
 
 export interface VoiceAssistantState {
@@ -127,8 +129,8 @@ export function useVoiceAssistant(opts: { enabled: boolean }): VoiceAssistantSta
           setIsProcessing(true)
         }
       },
-      onMCPToolResult: (toolName, content) => {
-        setMcpToolResults(prev => ({ ...prev, [toolName]: { toolName, content } }))
+      onMCPToolResult: (toolName, content, frameId) => {
+        setMcpToolResults(prev => ({ ...prev, [toolName]: { toolName, content, frameId } }))
       },
     })
   }, [upsertMessage])

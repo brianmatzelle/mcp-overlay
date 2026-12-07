@@ -1,0 +1,146 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Quest XR probe</title>
+<style>
+  body { font: 16px system-ui, sans-serif; background: #111; color: #eee; padding: 24px; }
+  button { font-size: 18px; padding: 12px 20px; margin: 6px 6px 6px 0; }
+  pre { white-space: pre-wrap; background: #000; padding: 12px; border-radius: 8px; }
+</style>
+<h1>Quest XR probe</h1>
+<button onclick="run(probeCameraAccess)">1. camera-access</button>
+<button onclick="run(probeFeatures)">2. all features</button>
+<button onclick="run(probeUserMedia)">3. getUserMedia</button>
+<pre id="out">ready</pre>
+<script>
+const out = document.getElementById('out');
+// Every finished probe is appended to localStorage so results survive reloads and overlapping runs.
+const history = () => JSON.parse(localStorage.getItem('probeHistory') || '[]');
+async function run(fn) {
+  out.textContent = 'running ' + fn.name + '...';
+  let r;
+  try { r = await fn(); } catch (e) { r = { crashed: errStr(e) }; }
+  const h = history();
+  h.push({ probe: fn.name, at: new Date().toISOString(), result: r });
+  localStorage.setItem('probeHistory', JSON.stringify(h));
+  out.textContent = fn.name + ' @ ' + new Date().toLocaleTimeString() + '\n' + JSON.stringify(r, null, 2);
+  return r;
+}
+const errStr = (e) => (e && e.name ? e.name + ': ' + e.message : String(e));
+const withTimeout = (p, ms, label) => Promise.race([
+  p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout: ' + label)), ms)),
+]);
+
+// 1. Does the browser accept camera-access for immersive-ar, and does it deliver camera frames?
+async function probeCameraAccess() {
+  const r = { secureContext: isSecureContext, hasXR: !!navigator.xr };
+  if (!navigator.xr) return r;
+  r.arSupported = await navigator.xr.isSessionSupported('immersive-ar').catch(errStr);
+  r.apiSurface = {
+    XRWebGLBinding: typeof XRWebGLBinding !== 'undefined',
+    getCameraImage: typeof XRWebGLBinding !== 'undefined' && 'getCameraImage' in XRWebGLBinding.prototype,
+    XRCamera: typeof XRCamera !== 'undefined',
+    viewCameraAttr: typeof XRView !== 'undefined' && 'camera' in XRView.prototype,
+  };
+  let session;
+  try {
+    session = await withTimeout(
+      navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['camera-access'] }),
+      60000, 'requestSession');
+  } catch (e) {
+    r.requestSession = 'REJECTED - ' + errStr(e);
+    return r;
+  }
+  r.requestSession = 'GRANTED';
+  r.enabledFeatures = session.enabledFeatures ? Array.from(session.enabledFeatures) : 'n/a';
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2', { xrCompatible: true });
+    await gl.makeXRCompatible();
+    await session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+    const refSpace = await session.requestReferenceSpace('local');
+    const binding = new XRWebGLBinding(session, gl);
+    r.frames = await withTimeout(new Promise((resolve) => {
+      const seen = [];
+      let n = 0;
+      const onFrame = (t, frame) => {
+        n++;
+        const pose = frame.getViewerPose(refSpace);
+        if (pose) {
+          for (const view of pose.views) {
+            const cam = view.camera;
+            const rec = { frame: n, eye: view.eye, hasCamera: !!cam };
+            if (cam) {
+              rec.width = cam.width; rec.height = cam.height;
+              try { rec.texture = !!binding.getCameraImage(cam); } catch (e) { rec.texture = errStr(e); }
+              rec.projectionMatrix = Array.from(view.projectionMatrix).map((x) => +x.toFixed(4));
+            }
+            seen.push(rec);
+          }
+        }
+        if (n >= 90 || seen.some((s) => s.hasCamera && s.texture === true)) resolve({ framesRun: n, last: seen.slice(-2) });
+        else session.requestAnimationFrame(onFrame);
+      };
+      session.requestAnimationFrame(onFrame);
+    }), 20000, 'xr frames');
+  } catch (e) {
+    r.frameError = errStr(e);
+  }
+  try { await session.end(); } catch (e) {}
+  return r;
+}
+
+// 2. Which of the app's optional features does this browser actually enable?
+async function probeFeatures() {
+  const wanted = ['camera-access', 'anchors', 'hand-tracking', 'layers', 'mesh-detection',
+    'plane-detection', 'dom-overlay', 'hit-test', 'depth-sensing', 'light-estimation', 'bounded-floor'];
+  const r = { requested: wanted };
+  let session;
+  try {
+    const pending = navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local-floor'],
+      optionalFeatures: wanted,
+      depthSensing: { usagePreference: ['gpu-optimized', 'cpu-optimized'], dataFormatPreference: ['luminance-alpha', 'float32', 'unsigned-short'] },
+    });
+    pending.then((s) => { window.__lastSession = s; }, () => {});
+    session = await withTimeout(pending, 150000, 'requestSession');
+  } catch (e) {
+    r.requestSession = 'REJECTED - ' + errStr(e);
+    return r;
+  }
+  r.enabled = session.enabledFeatures ? Array.from(session.enabledFeatures) : 'n/a';
+  r.notEnabled = Array.isArray(r.enabled) ? wanted.filter((f) => !r.enabled.includes(f)) : 'n/a';
+  try { await session.end(); } catch (e) {}
+  return r;
+}
+
+// 3. What does plain getUserMedia expose (cameras, resolution, any intrinsics)?
+async function probeUserMedia() {
+  const r = {};
+  try {
+    const stream = await withTimeout(navigator.mediaDevices.getUserMedia({ video: true }), 60000, 'getUserMedia');
+    r.firstStream = stream.getVideoTracks().map((t) => ({ label: t.label, settings: t.getSettings() }));
+    stream.getTracks().forEach((t) => t.stop());
+  } catch (e) {
+    r.getUserMedia = 'FAILED - ' + errStr(e);
+  }
+  const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  r.cameras = [];
+  for (const d of devices) {
+    const rec = { label: d.label, deviceId: d.deviceId.slice(0, 8) };
+    try {
+      const s = await withTimeout(navigator.mediaDevices.getUserMedia({
+        video: { deviceId: { exact: d.deviceId }, width: { ideal: 1920 }, height: { ideal: 1440 } },
+      }), 20000, 'open ' + d.label);
+      const t = s.getVideoTracks()[0];
+      rec.settings = t.getSettings();
+      rec.capabilityKeys = t.getCapabilities ? Object.keys(t.getCapabilities()) : 'n/a';
+      rec.capabilities = t.getCapabilities ? t.getCapabilities() : 'n/a';
+      s.getTracks().forEach((x) => x.stop());
+    } catch (e) {
+      rec.error = errStr(e);
+    }
+    r.cameras.push(rec);
+  }
+  return r;
+}
+</script>

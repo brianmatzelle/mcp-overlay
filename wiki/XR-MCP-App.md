@@ -15,8 +15,8 @@ App.tsx (useVoiceAssistant + useGazeAnchor)
             ├── <Window> + <CitiBikeStatus3D />          (voice-triggered)
             ├── <Window> + <SportsSearch3D />             (voice-triggered)
             ├── <Window> + <VideoPlayer3D />              (voice-triggered)
-            ├── <DetectionOverlay3D />                    (YOLO bounding boxes)
-            └── <ObjectAnnotations3D />                   (gaze-anchored)
+            ├── <DetectionOverlay3D />                    (YOLO bounding boxes, placed on the objects)
+            └── <ObjectAnnotations3D />                   (a card above each object; gaze-anchored as fallback)
 ```
 
 Every panel is a draggable, resizable `Window` component. Users grab the title bar to reposition any window in 3D space and use the resize handle to scale. Positions persist to localStorage.
@@ -52,13 +52,13 @@ Each MCP tool has a dedicated 3D renderer:
 | `citibike-status` | `CitiBikeStatus3D` | Station name, classic/ebike counts (color-coded), docks available, capacity bar |
 | `search-streams` | `SportsSearch3D` | Game list with league badges, titles, times |
 | `show-stream` | `VideoPlayer3D` | HLS video player (parses stream URL from JSON) |
-| `research-visible-objects` | `ObjectAnnotations3D` | Object detection cards with identification + enrichment (gaze-anchored) |
+| `research-visible-objects` | `ObjectAnnotations3D` | Object detection cards with identification + enrichment, one above each object (gaze-anchored when the camera frame has no pose) |
 
 All components parse raw JSON from `mcpToolResults[toolName].content[0].text` and render it as `<Text>` and `<mesh>` primitives — pure WebGL, no HTML.
 
 ## Gaze Anchoring
 
-Vision results are special — they anchor to where the user was looking when they started speaking, not as a HUD element.
+Vision results are special — they are placed in the room, not as a HUD element. When the camera frame the tool looked at has a pose (Quest passthrough camera calibration + headset depth map; see Overlay Placement in the root `CLAUDE.md`), each object gets its card right above it. Otherwise they anchor to where the user was looking when they started speaking:
 
 ```mermaid
 graph TD
@@ -172,9 +172,10 @@ HTTPS is required because WebXR APIs need a secure context, even on localhost.
 | `src/components/CitiBikeStatus3D.tsx` | Citibike data → 3D text |
 | `src/components/SportsSearch3D.tsx` | Sports listings → 3D text |
 | `src/components/VideoPlayer3D.tsx` | HLS video in 3D |
-| `src/components/ObjectAnnotations3D.tsx` | Gaze-anchored vision results |
+| `src/components/ObjectAnnotations3D.tsx` | Vision results: a card above each object |
+| `src/passthrough/` | Camera calibration, pose history and depth lookup that place overlays on real objects (see Overlay Placement in the root `CLAUDE.md`) |
 | `src/components/VoiceIndicator3D.tsx` | Status sphere with pulse |
-| `src/components/DetectionOverlay3D.tsx` | YOLO bounding boxes |
+| `src/components/DetectionOverlay3D.tsx` | YOLO bounding boxes, placed on the objects in the room |
 | `src/design-system.ts` | Colors, spacing, typography tokens |
 | `src/mcp.ts` | Lightweight JSON-RPC MCP client |
 

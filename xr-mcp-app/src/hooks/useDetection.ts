@@ -6,6 +6,7 @@
 
 import { useRef, useState, useEffect, useCallback } from 'react'
 import { useXR } from '@react-three/xr'
+import type { CapturedFrame, CaptureOptions, FrameRecord } from './useXRCamera.ts'
 
 export interface BoundingBox {
   x1: number
@@ -27,8 +28,16 @@ export interface DetectionState {
   fps: number
   latency: number
   imageSize: { width: number; height: number } | null
+  /** The frame the detections were found in: where it was taken from, and distances */
+  frame: FrameRecord | null
   error: string | null
 }
+
+/**
+ * YOLO works on 640 px images, so sending more only costs JPEG encoding time on the headset
+ * and upload time. The frame's pose is scaled to match.
+ */
+const DETECTION_IMAGE_SIZE = 640
 
 interface UseDetectionOptions {
   targetFps?: number
@@ -37,7 +46,7 @@ interface UseDetectionOptions {
 }
 
 export function useDetection(
-  captureFrame: () => string | null,
+  captureFrame: (options?: CaptureOptions) => CapturedFrame | null,
   cameraReady: boolean,
   options: UseDetectionOptions = {},
 ) {
@@ -52,6 +61,7 @@ export function useDetection(
     fps: 0,
     latency: 0,
     imageSize: null,
+    frame: null,
     error: null,
   })
 
@@ -67,8 +77,9 @@ export function useDetection(
   const detectFrame = useCallback(async () => {
     if (isProcessingRef.current) return
 
-    const base64 = captureFrameRef.current()
-    if (!base64) return
+    const captured = captureFrameRef.current({ maxSize: DETECTION_IMAGE_SIZE })
+    if (!captured) return
+    const { base64, record } = captured
 
     isProcessingRef.current = true
     const startTime = performance.now()
@@ -96,6 +107,7 @@ export function useDetection(
           detections: result.detections || [],
           latency,
           imageSize: result.image_size || prev.imageSize,
+          frame: record,
           error: null,
         }))
       }
@@ -116,7 +128,7 @@ export function useDetection(
         clearInterval(fpsIntervalRef.current)
         fpsIntervalRef.current = null
       }
-      setState((prev) => ({ ...prev, isActive: false, detections: [], fps: 0 }))
+      setState((prev) => ({ ...prev, isActive: false, detections: [], frame: null, fps: 0 }))
       return
     }
 
@@ -128,8 +140,10 @@ export function useDetection(
     }, frameInterval)
 
     fpsIntervalRef.current = window.setInterval(() => {
-      setState((prev) => ({ ...prev, fps: frameCountRef.current }))
+      // Read the count now: React runs the updater later, after the reset below.
+      const fps = frameCountRef.current
       frameCountRef.current = 0
+      setState((prev) => ({ ...prev, fps }))
     }, 1000)
 
     return () => {

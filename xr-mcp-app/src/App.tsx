@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useMemo } from 'react'
 import { Canvas } from '@react-three/fiber'
 import { XR, createXRStore, useXR } from '@react-three/xr'
 import { useVoiceAssistant } from './hooks/useVoiceAssistant.ts'
-import { useXRCamera, preAcquireCamera } from './hooks/useXRCamera.ts'
+import { useXRCamera, preAcquireCamera, type FrameRecord } from './hooks/useXRCamera.ts'
 import { useCameraFrameSender } from './hooks/useCameraFrameSender.ts'
 import { Window, type WindowAction } from './components/XRWindow.tsx'
 import { SubwayArrivals3D } from './components/SubwayArrivals3D.tsx'
@@ -28,8 +28,15 @@ const xrStore = createXRStore({
       'plane-detection',
       'dom-overlay',
       'hit-test',
+      'depth-sensing',
     ],
-  },
+    // Depth map of the room, used to put overlays at the distance of the thing they annotate.
+    // This is the one configuration Quest grants; useXRCamera reads it back on the CPU.
+    depthSensing: {
+      usagePreference: ['gpu-optimized'],
+      dataFormatPreference: ['unsigned-short'],
+    },
+  } as XRSessionInit,
 })
 
 /** 3D scene rendered inside XR */
@@ -44,7 +51,7 @@ function XRScene() {
   const gazeAnchor = useGazeAnchor(voice.isListening)
 
   // Camera frame capture + streaming to Garvis server
-  const { state: cameraState, captureFrame } = useXRCamera()
+  const { state: cameraState, captureFrame, getFrame } = useXRCamera()
   useCameraFrameSender(captureFrame, voice.client, voice.isConnected, { fps: 1 })
 
   // Live YOLO detection overlay (debug + visual feedback)
@@ -58,7 +65,8 @@ function XRScene() {
   const citibikeText = voice.mcpToolResults['citibike-status']?.content?.[0]?.text ?? null
   const searchText = voice.mcpToolResults['search-streams']?.content?.[0]?.text ?? null
   const streamData = voice.mcpToolResults['show-stream']?.content?.[0]?.text ?? null
-  const visionText = voice.mcpToolResults['research-visible-objects']?.content?.[0]?.text ?? null
+  const visionResult = voice.mcpToolResults['research-visible-objects']
+  const visionText = visionResult?.content?.[0]?.text ?? null
 
   // Parse stream URL from show-stream result
   const streamUrl = useMemo(() => {
@@ -79,20 +87,34 @@ function XRScene() {
   const [videoVisible, setVideoVisible] = useState(true)
   const [visionVisible, setVisionVisible] = useState(true)
   const [yoloVisible, setYoloVisible] = useState(true)
+  // The camera frame the vision tool looked at: where it was taken from, and distances.
+  // Looked up while rendering the new result (not in an effect), so the cards never spend a frame
+  // at the fallback position; and kept, because frame records only live for about a minute.
+  const [visionFrameOf, setVisionFrameOf] = useState<{ result: typeof visionResult | undefined; frame: FrameRecord | null }>({
+    result: undefined,
+    frame: null,
+  })
+  if (visionFrameOf.result !== visionResult) {
+    setVisionFrameOf({
+      result: visionResult,
+      frame: visionResult?.frameId !== undefined ? getFrame(visionResult.frameId) : null,
+    })
+  }
+  const visionFrame = visionFrameOf.result === visionResult ? visionFrameOf.frame : null
 
   // Re-show panels when new data arrives from voice
   const prevSubwayRef = useRef<string | null>(null)
   const prevCitibikeRef = useRef<string | null>(null)
   const prevSearchRef = useRef<string | null>(null)
-  const prevVisionRef = useRef<string | null>(null)
+  const prevVisionRef = useRef<typeof visionResult>(undefined)
   const prevStreamRef = useRef<string | null>(null)
   useEffect(() => {
-    if (visionText && visionText !== prevVisionRef.current) {
+    if (visionResult && visionResult !== prevVisionRef.current) {
       setVisionVisible(true)
       gazeAnchor.consumeGaze('research-visible-objects')
     }
-    prevVisionRef.current = visionText
-  }, [visionText, gazeAnchor])
+    prevVisionRef.current = visionResult
+  }, [visionResult, gazeAnchor])
   useEffect(() => {
     if (subwayText && subwayText !== prevSubwayRef.current) {
       setSubwayVisible(true)
@@ -236,10 +258,9 @@ function XRScene() {
         <DetectionOverlay3D
           detections={detection.detections}
           imageSize={detection.imageSize}
+          frame={detection.frame}
           fps={detection.fps}
           latency={detection.latency}
-          projectionMatrix={cameraState.projectionMatrix}
-          isRawCameraAccess={cameraState.isRawCameraAccess}
         />
       )}
 
@@ -247,8 +268,7 @@ function XRScene() {
       {visionText && visionVisible && (
         <ObjectAnnotations3D
           contentText={visionText}
-          projectionMatrix={cameraState.projectionMatrix}
-          isRawCameraAccess={cameraState.isRawCameraAccess}
+          frame={visionFrame}
           worldPosition={gazeAnchor.toolAnchors['research-visible-objects']}
         />
       )}

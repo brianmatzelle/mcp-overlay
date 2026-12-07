@@ -1,0 +1,329 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Quest calib experiment</title>
+<body style="background:#111;color:#eee;font:16px system-ui;padding:24px">
+<h1>Quest calibration experiment</h1>
+<pre id="out">ready</pre>
+<script>
+// Captures, in one immersive-ar session and inside one XR frame callback:
+//   camera frames (getUserMedia) + head pose + eye views + planes + meshes + depth + hands/controllers.
+// The result is stored as JSON in window.__resultJson and fetched in chunks over CDP.
+const out = document.getElementById('out');
+const errStr = (e) => (e && e.name ? e.name + ': ' + e.message : String(e));
+const pt = (p) => (p ? { x: p.x, y: p.y, z: p.z, w: p.w } : null);
+const arr = (m) => Array.from(m);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const withTimeout = (p, ms, label) => Promise.race([
+  p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout: ' + label)), ms)),
+]);
+function b64(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+function banner(text) {
+  out.style.cssText = 'font:700 44px system-ui;white-space:pre-wrap;color:#fff;background:#063;padding:32px;border-radius:16px';
+  out.textContent = text;
+  return true;
+}
+let cams = null;
+async function openCameras(backOnly) {
+  if (cams) return cams;
+  // One throwaway stream first so that labels are populated.
+  try { (await navigator.mediaDevices.getUserMedia({ video: true })).getTracks().forEach((t) => t.stop()); } catch (e) {}
+  const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  const list = [];
+  for (const d of devices) {
+    if (backOnly && !/back/.test(d.label)) continue;
+    const rec = { label: d.label, deviceId: d.deviceId };
+    try {
+      const stream = await withTimeout(navigator.mediaDevices.getUserMedia({
+        video: { deviceId: { exact: d.deviceId }, width: { ideal: 1280 }, height: { ideal: 1280 } },
+      }), 20000, 'open ' + d.label);
+      const track = stream.getVideoTracks()[0];
+      const s = track.getSettings();
+      rec.settings = {
+        width: s.width, height: s.height, frameRate: s.frameRate, facingMode: s.facingMode,
+        lensCalibration: s.lensCalibration ? arr(s.lensCalibration) : null,
+        lensRotation: pt(s.lensRotation), lensTranslation: pt(s.lensTranslation),
+      };
+      const video = document.createElement('video');
+      video.playsInline = true; video.muted = true; video.srcObject = stream;
+      await withTimeout(video.play(), 10000, 'play ' + d.label);
+      rec.video = video; rec.stream = stream; rec.track = track;
+      // Frame timing: captureTime is on the performance.now() timeline.
+      rec.vfc = { count: 0, last: null };
+      if (video.requestVideoFrameCallback) {
+        const loop = (now, md) => {
+          rec.vfc.count++;
+          rec.vfc.last = { now, captureTime: md.captureTime, presentationTime: md.presentationTime,
+            expectedDisplayTime: md.expectedDisplayTime, mediaTime: md.mediaTime, presentedFrames: md.presentedFrames };
+          video.requestVideoFrameCallback(loop);
+        };
+        video.requestVideoFrameCallback(loop);
+      }
+    } catch (e) { rec.error = errStr(e); }
+    list.push(rec);
+  }
+  cams = list;
+  return cams;
+}
+function closeCameras() {
+  if (!cams) return;
+  for (const c of cams) if (c.stream) c.stream.getTracks().forEach((t) => t.stop());
+  cams = null;
+}
+function grab(cam, quality, scale, defer) {
+  const v = cam.video;
+  if (!v || !v.videoWidth) return null;
+  const t0 = performance.now();
+  const c = document.createElement('canvas');
+  c.width = Math.round(v.videoWidth * (scale || 1)); c.height = Math.round(v.videoHeight * (scale || 1));
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  const rec = {
+    label: cam.label, w: c.width, h: c.height, perfNow: t0, drawMs: performance.now() - t0, currentTime: v.currentTime,
+    readyState: v.readyState, trackState: cam.track.readyState, muted: cam.track.muted,
+    vfc: cam.vfc ? { count: cam.vfc.count, last: cam.vfc.last } : null,
+  };
+  if (defer) { rec._canvas = c; rec._quality = quality ?? 0.85; }
+  else rec.jpeg = c.toDataURL('image/jpeg', quality ?? 0.85);
+  return rec;
+}
+function encodeDeferred(r) {
+  const each = (f) => { if (f && f._canvas) { f.jpeg = f._canvas.toDataURL('image/jpeg', f._quality); delete f._canvas; delete f._quality; } };
+  (r.preSessionFrames || []).forEach(each); (r.postSessionFrames || []).forEach(each);
+  (r.samples || []).forEach((s) => (s.frames || []).forEach(each));
+}
+
+// --- GPU depth readback -------------------------------------------------------------------
+let depthProg = null;
+function getDepthProg(gl) {
+  if (depthProg) return depthProg;
+  const vs = `#version 300 es
+  void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
+  const fs = `#version 300 es
+  precision highp float; precision highp int; precision highp sampler2DArray;
+  uniform sampler2DArray uTex; uniform int uLayer; out vec4 o;
+  void main() {
+    float d = texelFetch(uTex, ivec3(ivec2(gl_FragCoord.xy), uLayer), 0).r;
+    float v = clamp(d, 0.0, 1.0) * 16777215.0;
+    float b0 = floor(v / 65536.0); float b1 = floor((v - b0 * 65536.0) / 256.0); float b2 = v - b0 * 65536.0 - b1 * 256.0;
+    o = vec4(b0 / 255.0, b1 / 255.0, b2 / 255.0, 1.0);
+  }`;
+  const mk = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(s));
+    return s;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, mk(gl.VERTEX_SHADER, vs)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(p));
+  depthProg = { p, uTex: gl.getUniformLocation(p, 'uTex'), uLayer: gl.getUniformLocation(p, 'uLayer') };
+  return depthProg;
+}
+function readDepthGpu(gl, info) {
+  const w = info.width, h = info.height;
+  const prog = getDepthProg(gl);
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  gl.viewport(0, 0, w, h);
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.disable(gl.SCISSOR_TEST);
+  gl.useProgram(prog.p);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, info.texture);
+  gl.uniform1i(prog.uTex, 0);
+  gl.uniform1i(prog.uLayer, info.imageIndex ?? 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const px = new Uint8Array(w * h * 4);
+  gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  const glErr = gl.getError();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+  gl.deleteFramebuffer(fb); gl.deleteTexture(tex);
+  // keep 3 bytes per pixel
+  const rgb = new Uint8Array(w * h * 3);
+  for (let i = 0, j = 0; i < px.length; i += 4, j += 3) { rgb[j] = px[i]; rgb[j + 1] = px[i + 1]; rgb[j + 2] = px[i + 2]; }
+  return { fbStatus: status, glErr, rgb24: b64(rgb) };
+}
+function depthMeta(info) {
+  const m = { width: info.width, height: info.height, rawValueToMeters: info.rawValueToMeters,
+    normDepthBufferFromNormView: info.normDepthBufferFromNormView ? arr(info.normDepthBufferFromNormView.matrix) : null,
+    keys: [] };
+  for (const k in info) m.keys.push(k);
+  for (const k of ['depthNear', 'depthFar', 'imageIndex', 'textureType', 'isValid']) if (k in info) m[k] = info[k];
+  if (m.depthFar === Infinity) m.depthFar = 'Infinity';
+  if (info.projectionMatrix) m.projectionMatrix = arr(info.projectionMatrix);
+  if (info.transform) m.transformMatrix = arr(info.transform.matrix);
+  return m;
+}
+
+// --- main ----------------------------------------------------------------------------------
+async function runCapture(opts = {}) {
+  const o = Object.assign({ warmupFrames: 150, samples: 3, sampleGap: 45, fullMesh: true, quality: 0.85,
+    depth: true, usage: ['gpu-optimized', 'cpu-optimized'], formats: ['luminance-alpha', 'float32', 'unsigned-short'],
+    backOnly: true, frameScale: 1, deferEncode: true, logPoses: true }, opts);
+  const r = { startedAt: new Date().toISOString(), ua: navigator.userAgent, opts: o, log: [] };
+  window.__capture = r; window.__resultJson = null;
+  out.textContent = 'opening cameras...';
+  const cs = await openCameras(o.backOnly);
+  r.cameras = cs.map((c) => ({ label: c.label, deviceId: c.deviceId.slice(0, 8), settings: c.settings, error: c.error }));
+  await sleep(700);
+  r.preSessionFrames = cs.map((c) => grab(c, o.quality, o.frameScale, false));
+
+  out.textContent = 'requesting session...';
+  const optional = ['hit-test', 'anchors', 'plane-detection', 'mesh-detection', 'hand-tracking'];
+  const init = { requiredFeatures: ['local-floor'], optionalFeatures: optional };
+  if (o.depth) { optional.push('depth-sensing'); init.depthSensing = { usagePreference: o.usage, dataFormatPreference: o.formats }; }
+  const pending = navigator.xr.requestSession('immersive-ar', init);
+  pending.then((s) => { window.__lastSession = s; }, () => {});
+  let session;
+  try { session = await withTimeout(pending, 25000, "requestSession"); }
+  catch (e) { r.requestSession = 'REJECTED - ' + errStr(e); closeCameras(); return finish(r); }
+  r.requestSession = 'GRANTED';
+  r.enabledFeatures = session.enabledFeatures ? Array.from(session.enabledFeatures) : null;
+  try { r.depthUsage = session.depthUsage; r.depthDataFormat = session.depthDataFormat; } catch (e) { r.log.push('depth attrs: ' + errStr(e)); }
+  r.environmentBlendMode = session.environmentBlendMode;
+
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2', { xrCompatible: true });
+    await gl.makeXRCompatible();
+    const layer = new XRWebGLLayer(session, gl);
+    await session.updateRenderState({ baseLayer: layer });
+    const refSpace = await session.requestReferenceSpace('local-floor');
+    const viewerSpace = await session.requestReferenceSpace('viewer');
+    let hitSource = null;
+    try { hitSource = await session.requestHitTestSource({ space: viewerSpace }); } catch (e) { r.log.push('hit-test source: ' + errStr(e)); }
+    let binding = null;
+    try { binding = new XRWebGLBinding(session, gl); } catch (e) { r.log.push('binding: ' + errStr(e)); }
+    r.renderState = { depthNear: session.renderState.depthNear, depthFar: session.renderState.depthFar };
+    r.framebuffer = { w: layer.framebufferWidth, h: layer.framebufferHeight };
+    r.samples = [];
+    r.poseLog = [];
+
+    await withTimeout(new Promise((resolve) => {
+      let n = 0;
+      const onFrame = (t, frame) => {
+        n++;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+        gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        if (o.logPoses) { const lp = frame.getViewerPose(refSpace); if (lp) r.poseLog.push([t, performance.now(), frame.predictedDisplayTime ?? null].concat(arr(lp.transform.matrix))); }
+        const due = n >= o.warmupFrames && (n - o.warmupFrames) % o.sampleGap === 0;
+        if (due) {
+          const s = { frameIndex: n, t, perfNow: performance.now() };
+          try {
+            const vp = frame.getViewerPose(refSpace);
+            if (!vp) { s.noPose = true; }
+            else {
+              // camera frames first, to be as close to the pose as possible
+              s.frames = cs.map((c) => grab(c, o.quality, o.frameScale, o.deferEncode));
+              s.viewer = { matrix: arr(vp.transform.matrix), emulatedPosition: vp.emulatedPosition };
+              s.views = vp.views.map((v) => {
+                const vpt = layer.getViewport(v);
+                return { eye: v.eye, matrix: arr(v.transform.matrix), projection: arr(v.projectionMatrix),
+                  viewport: [vpt.x, vpt.y, vpt.width, vpt.height] };
+              });
+              if (hitSource) {
+                s.hits = frame.getHitTestResults(hitSource).map((h) => { const p = h.getPose(refSpace); return p ? arr(p.transform.matrix) : null; });
+              }
+              if (frame.detectedPlanes) {
+                s.planes = [...frame.detectedPlanes].map((pl) => {
+                  const p = frame.getPose(pl.planeSpace, refSpace);
+                  return { orientation: pl.orientation, semanticLabel: pl.semanticLabel,
+                    polygon: pl.polygon.map((q) => [q.x, q.y, q.z]), matrix: p ? arr(p.transform.matrix) : null };
+                });
+              }
+              if (frame.detectedMeshes) {
+                s.meshes = [...frame.detectedMeshes].map((m) => {
+                  const p = frame.getPose(m.meshSpace, refSpace);
+                  const rec = { semanticLabel: m.semanticLabel, vertexCount: m.vertices.length / 3, indexCount: m.indices.length,
+                    matrix: p ? arr(p.transform.matrix) : null };
+                  if (o.fullMesh && r.samples.length === 0) {
+                    rec.vertices = b64(new Uint8Array(m.vertices.buffer, m.vertices.byteOffset, m.vertices.byteLength));
+                    rec.indices = b64(new Uint8Array(m.indices.buffer, m.indices.byteOffset, m.indices.byteLength));
+                    rec.indexBytes = m.indices.BYTES_PER_ELEMENT;
+                  }
+                  return rec;
+                });
+              }
+              s.inputs = [...session.inputSources].map((src) => {
+                const rec = { handedness: src.handedness, targetRayMode: src.targetRayMode, profiles: arr(src.profiles), hasHand: !!src.hand };
+                const tp = frame.getPose(src.targetRaySpace, refSpace);
+                rec.targetRay = tp ? arr(tp.transform.matrix) : null;
+                if (src.gripSpace) { const gp = frame.getPose(src.gripSpace, refSpace); rec.grip = gp ? arr(gp.transform.matrix) : null; }
+                if (src.hand) {
+                  rec.joints = {};
+                  for (const [name, space] of src.hand) {
+                    const jp = frame.getJointPose(space, refSpace);
+                    rec.joints[name] = jp ? [jp.transform.position.x, jp.transform.position.y, jp.transform.position.z, jp.radius] : null;
+                  }
+                }
+                return rec;
+              });
+              if (o.depth) {
+                s.depth = vp.views.map((v) => {
+                  const d = { eye: v.eye };
+                  try {
+                    if (r.depthUsage === 'cpu-optimized') {
+                      const info = frame.getDepthInformation(v);
+                      if (!info) { d.none = true; return d; }
+                      Object.assign(d, depthMeta(info));
+                      d.data = b64(new Uint8Array(info.data));
+                    } else if (binding) {
+                      const info = binding.getDepthInformation(v);
+                      if (!info) { d.none = true; return d; }
+                      Object.assign(d, depthMeta(info));
+                      Object.assign(d, readDepthGpu(gl, info));
+                    }
+                  } catch (e) { d.error = errStr(e); }
+                  return d;
+                });
+                gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+              }
+            }
+          } catch (e) { s.error = errStr(e); }
+          s.captureMs = performance.now() - s.perfNow;
+          r.samples.push(s);
+          out.textContent = 'sample ' + r.samples.length + ' / ' + o.samples;
+        }
+        if (r.samples.length >= o.samples) resolve();
+        else session.requestAnimationFrame(onFrame);
+      };
+      session.requestAnimationFrame(onFrame);
+    }), 45000, 'xr frames');
+  } catch (e) {
+    r.sessionError = errStr(e);
+  }
+  try { await session.end(); } catch (e) { r.log.push('end: ' + errStr(e)); }
+  await sleep(500);
+  r.postSessionFrames = cams ? cams.map((c) => grab(c, o.quality, o.frameScale, false)) : null;
+  if (!o.keepCameras) closeCameras();
+  return finish(r);
+}
+function finish(r) {
+  encodeDeferred(r);
+  out.style.cssText = '';
+  r.finishedAt = new Date().toISOString();
+  window.__resultJson = JSON.stringify(r);
+  const summary = {
+    requestSession: r.requestSession, sessionError: r.sessionError, log: r.log, enabledFeatures: r.enabledFeatures,
+    depthUsage: r.depthUsage, depthDataFormat: r.depthDataFormat, jsonLength: window.__resultJson.length, poseLog: r.poseLog && r.poseLog.length,
+    cameras: (r.cameras || []).map((c) => ({ label: c.label, error: c.error, size: c.settings && [c.settings.width, c.settings.height] })),
+    samples: (r.samples || []).map((s) => ({ frameIndex: s.frameIndex, error: s.error, noPose: s.noPose, captureMs: s.captureMs,
+      frames: (s.frames || []).map((f) => f && [f.w, f.h, f.jpeg.length]), planes: s.planes && s.planes.length,
+      meshes: s.meshes && s.meshes.map((m) => [m.semanticLabel, m.vertexCount]), hits: s.hits && s.hits.length,
+      inputs: s.inputs && s.inputs.map((i) => [i.handedness, i.targetRayMode, i.hasHand, !!i.targetRay]),
+      depth: s.depth && s.depth.map((d) => ({ eye: d.eye, error: d.error, none: d.none, width: d.width, height: d.height,
+        keys: d.keys, depthNear: d.depthNear, depthFar: d.depthFar, rawValueToMeters: d.rawValueToMeters, fbStatus: d.fbStatus, glErr: d.glErr,
+        bytes: (d.rgb24 || d.data || '').length })) })),
+  };
+  out.textContent = JSON.stringify(summary, null, 2);
+  return summary;
+}
+</script>

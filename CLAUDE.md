@@ -21,6 +21,8 @@ Monorepo containing six subprojects. `garvis/`, `mcp-app-sandbox/`, `manim-mcp/`
 - **`vision-explorer2/`** — **[Standalone Vision App]** Real-time object detection web app. Client-side YOLO v8 inference via ONNX Runtime Web, with Claude Vision enrichment over WebSocket. React + Zustand + Tailwind frontend (pnpm), FastAPI backend. Standalone — not integrated into `run.sh`.
 - **`manim-mcp/`** — **[Tool Patterns + Streaming]** AI math tutoring platform. Renders Manim animations from math expressions via MCP tools, streams Claude responses via SSE. Python FastAPI + FastMCP backend, Next.js 15 frontend, AWS infrastructure.
 
+`tools/quest-probe/` is not a subproject: it holds the test pages and scripts that drive the Quest browser over USB (feature probes, calibration captures, alignment and lag checks, running the app remotely). Its README lists them.
+
 ## XR MCP App Architecture — `xr-mcp-app/`
 
 The integration app that composes capabilities from the other subprojects. Dual-mode rendering: browser (DOM) and XR (3D).
@@ -38,8 +40,8 @@ App.tsx
             ├── <Window> + <CitiBikeStatus3D />    (tool: citibike-status)
             ├── <Window> + <SportsSearch3D />      (tool: search-streams)
             ├── <Window> + <VideoPlayer3D />       (tool: show-stream → stream_url, HLS)
-            ├── <DetectionOverlay3D />             (live YOLO boxes — continuous, not voice-triggered)
-            └── <ObjectAnnotations3D />            (tool: research-visible-objects, gaze-anchored)
+            ├── <DetectionOverlay3D />             (live YOLO boxes on the objects — continuous, not voice-triggered)
+            └── <ObjectAnnotations3D />            (tool: research-visible-objects, a card above each object)
 ```
 
 **Wiring a tool result to a panel touches three places**, and missing any one fails silently:
@@ -49,7 +51,7 @@ App.tsx
 
 All XR panels are draggable, resizable `Window` components (ported from garvis `Window.tsx`). Users can grab the title bar to reposition any window in 3D space and use the resize handle to scale. Positions persist to localStorage. MCP tool results only appear when triggered by voice through Garvis — the app is voice-first.
 
-Vision research results (`ObjectAnnotations3D`) are **gaze-anchored** — they appear in world space at the point the user was looking at when they started speaking, not as a HUD element. See Gaze Anchoring section below.
+Vision overlays (`DetectionOverlay3D`, `ObjectAnnotations3D`) are placed **on the objects they describe**, in world space: see Overlay Placement below. Gaze anchoring is the fallback for research results when the camera frame has no pose.
 
 ### Voice-Triggered MCP Flow (XR Mode)
 ```
@@ -62,18 +64,46 @@ User speaks → Mic (16kHz PCM) → WebSocket → Garvis server (port 8000)
 ```
 
 ### Camera Frame Flow
-`useXRCamera().captureFrame` feeds two independent consumers, both served by the Garvis server:
+`useXRCamera().captureFrame` feeds two independent consumers, both served by the Garvis server. It returns `{ base64, record }`; the `FrameRecord` says where the frame was taken from (see Overlay Placement):
 ```
-useCameraFrameSender (1 fps) → WebSocket JSON {"type": "camera_frame", "frame": <base64 JPEG>}
-  → VoicePipeline._latest_frame
+useCameraFrameSender (1 fps, full 1280x1280)
+  → WebSocket JSON {"type": "camera_frame", "frame": <base64 JPEG>, "frame_id": <record.id>}
+  → VoicePipeline._latest_frame / _latest_frame_id
   → injected as image_base64 when Claude calls research-visible-objects
     (no frame yet → the tool returns "No camera frame available" without calling the vision server)
+  → the result goes back as {"type": "mcp_tool_result", ..., "frame_id": <id of the frame the tool saw>}
+  → App.tsx looks the record up with getFrame(frameId) → ObjectAnnotations3D
 
-useDetection (3 fps) → POST /detect (YOLO on Garvis, port 8000) → DetectionOverlay3D
+useDetection (3 fps, scaled to 640 px) → POST /detect (YOLO on Garvis, port 8000)
+  → detections + the record of the frame they were found in → DetectionOverlay3D
 ```
-`preAcquireCamera()` is called from an `xrStore` subscription at the moment the session is created: the Quest browser only hands out the passthrough camera during session init — before or after, `getUserMedia` returns the front camera.
+`preAcquireCamera()` is called from an `xrStore` subscription at the moment the session is created: the Quest browser only hands out the passthrough camera during session init — before or after, `getUserMedia` returns the front camera. It asks for `camera 2, facing back` (the right-hand one) at its native 1280x1280, the size the calibration was checked at.
 
-### Gaze Anchoring (Vision Research)
+### Overlay Placement
+A box in a camera image becomes a place in the room in three steps, all in `xr-mcp-app/src/passthrough/` (pure maths, no React):
+```
+Every XR frame (useXRCamera):
+  viewer pose → PoseHistory (last ~1.3 s)
+
+captureFrame():
+  drawImage(video) → JPEG
+  pose time = the video frame's captureTime − 50 ms   (or read time − 80 ms if captureTime is unknown)
+  FrameRecord.pose = framePoseFromViewer(calibration from track.getSettings(), viewer pose at that time)
+
+Next XR frame:
+  DepthReader.read() → the depth map of the eye on the camera's side, read back to the CPU
+  FrameRecord.depth = buildDepthGrid()   (48x48 grid: nearest distance per cell, as seen from the camera)
+
+When boxes arrive for that frame (placement.ts measureBoxes):
+  distance = median of the grid over the middle of the box  (other boxes' median, else 1.5 m, if uncovered)
+  world point = pixelToWorld(pose, u, v, distance)
+```
+`DetectionOverlay3D` draws each box at that point, facing the camera, scaled by distance so line widths and labels keep their apparent size; boxes stay fixed in the room until the next result. `ObjectAnnotations3D` puts a card just above each object and turns it towards the viewer. A frame without a pose (no calibration on the track: any device but a Quest) falls back to the old head-locked plane with hand-tuned offsets.
+
+Checked without a headset against captures from `tools/quest-probe`: `scripts/check-passthrough.ts` (the TypeScript reproduces the numpy reference that was verified against camera images) and `scripts/check-placement.ts` (boxes placed from the right camera land where YOLO finds the same objects in the left camera: median 1.8 px off at 640 px, against 20 px at a fixed 1.5 m). **Run on the headset 2026-12-07** (Quest Browser 158, driven by `tools/quest-probe/run-app.mjs`): the session starts with `depth-sensing`, the depth readback inside three.js's frame works (no GL errors, about 1 ms per read), boxes sit on small objects (phone, bowl, keyboard, cup), and research cards — from a stand-in result made by `run-app.mjs --research`, not from the real voice path — float above their objects and stay put as the head moves. A healthy run logs `[XRCamera] Camera calibration`, `Depth sensing available`, `First depth map`, `[Detection] placed:` and, per research result, `[Annotations] placed above the objects:`. Known limits: an object that reaches past the camera image (73° across, narrower than the eye's view) gets a box cut off at the image edge; a box is where the object was when its frame was taken, so something moving trails by the detection delay (about 150 ms plus the wait for the next frame).
+
+### Gaze Anchoring (Vision Research fallback)
+Used for `research-visible-objects` only when the result's frame has no camera pose (see Overlay Placement); the anchor is still captured on every utterance.
 ```
 Every frame:
   useXRHitTest('viewer') → hitPositionRef (3D surface point under gaze)
@@ -101,7 +131,9 @@ Only `research-visible-objects` uses gaze anchoring. Other tool panels (subway, 
 
 ### Key Files
 - `xr-mcp-app/src/App.tsx` — Top-level: XR store + session features, `XRScene` (all hooks, per-tool result extraction, panel layout and visibility)
-- `xr-mcp-app/src/hooks/useXRCamera.ts` — Camera capture: tries WebXR raw camera access, falls back to getUserMedia; `preAcquireCamera()` for session-init timing
+- `xr-mcp-app/src/hooks/useXRCamera.ts` — Camera capture: tries WebXR raw camera access, falls back to getUserMedia; `preAcquireCamera()` for session-init timing. Keeps the viewer pose history, attaches a pose and a depth grid to every captured frame (`FrameRecord`), `getFrame(id)` finds recent ones
+- `xr-mcp-app/src/passthrough/` — `cameraModel.ts` (calibration → pinhole camera in world space, pixel ↔ world), `poseHistory.ts`, `depthReader.ts` (GPU depth map → CPU, with GL state saved and restored around it), `depthGrid.ts` (depth map → distances as the camera sees them), `placement.ts` (distance per box)
+- `xr-mcp-app/scripts/check-passthrough.ts`, `check-placement.ts` — headset-free checks of the above (run with `node`)
 - `xr-mcp-app/src/hooks/useCameraFrameSender.ts` / `useDetection.ts` — the two frame consumers (see Camera Frame Flow)
 - `xr-mcp-app/src/hooks/useVoiceAssistant.ts` — XR hook: bridges GarvisClient events → React state (messages, mcpToolResults map keyed by tool name, voice status)
 - `xr-mcp-app/src/hooks/useGazeAnchor.ts` — Continuous WebXR hit testing from viewer + gaze capture on speech onset. Provides `toolAnchors` (world positions keyed by tool name) and `consumeGaze()` to anchor tool results
@@ -142,7 +174,7 @@ How each subproject contributes to the goal of AR-overlaid MCP App UIs. See each
 - **Python**: FastMCP (`@mcp.tool()`) with `mcp.http_app()` mounted on FastAPI at `/mcp`. Used by garvis, vision-research-server, crackstreams, manim-mcp.
 - **JS/TS**: `@modelcontextprotocol/sdk` `McpServer` + `StreamableHTTPServerTransport`. Used by mta-subway, citibike.
 - **Browser clients**: Lightweight JSON-RPC 2.0 over fetch with `mcp-session-id` header (no SDK dependency). See `mcp-app-sandbox/src/mcp.ts` and `xr-mcp-app/src/mcp.ts`.
-- **Garvis** acts as both MCP server and MCP client, but its only native tool is `ping` (excluded from Claude). Every tool Claude can call in conversation comes through the bridge from the 4 external servers. The bridge connects once, at Garvis startup: a server that isn't up yet is logged (`Failed to connect to MCP server ...`) and skipped, and its tools stay missing until Garvis restarts. `run.sh` launches all five backends at once without waiting, so check Garvis's startup log for one `Connected to MCP server:` line per server.
+- **Garvis** acts as both MCP server and MCP client, but its only native tool is `ping` (excluded from Claude). Every tool Claude can call in conversation comes through the bridge from the 4 external servers. The bridge connects once, at Garvis startup: a server that isn't up yet is logged (`Failed to connect to MCP server ...`) and skipped, and its tools stay missing until Garvis restarts. `run.sh` therefore waits for ports 3001–3004 before starting Garvis; when starting services by hand, check Garvis's startup log for one `Connected to MCP server:` line per server.
 
 ## Quick Start Commands
 
@@ -174,8 +206,11 @@ cd web-client && npm install && npm run dev          # Next.js dev (port 3000)
 ### XR MCP App (from `xr-mcp-app/`)
 ```bash
 npm run dev                    # Vite dev server (HTTPS, port 5174)
+npx vite --mode usb --port 8765  # plain http, for a headset on USB (adb reverse tcp:8765 tcp:8765 → http://localhost:8765)
 npm run build                  # tsc -b && vite build
 npx tsc -b                     # Type check only
+node scripts/check-passthrough.ts [captureDir]   # overlay maths; captureDir = a tools/quest-probe capture with reference.json
+node scripts/check-placement.ts <captureDir>     # end-to-end placement on a capture (needs detections.json)
 # Requires: MTA MCP server on port 3001, Citibike MCP server on port 3002, Garvis server on port 8000 (for voice)
 ```
 
@@ -233,11 +268,11 @@ cd backend && pip install -r requirements.txt && uvicorn main:app --reload --por
 | manim-mcp/web-client | — | `npm run lint` (ESLint) |
 | vision-explorer2/frontend | `pnpm vitest run` (single file: `pnpm vitest run src/lib/yolo.test.ts`) | `pnpm lint` + `pnpm tsc --noEmit` |
 | vision-explorer2/backend | — (no tests) | `ruff check .` |
-| xr-mcp-app | — | `npx tsc -b` (type check only) |
+| xr-mcp-app | `node scripts/check-passthrough.ts` (overlay maths only, no test runner) | `npx tsc -b` (type check only) |
 | mcp-app-sandbox | — (none configured) | — (none configured) |
 | vision-research-server | — | — |
 
-The only test files in the repo are `vision-explorer2/frontend/src/lib/{yolo,tracker}.test.ts`. For everything on the XR path, verification means type-checking and running it on the headset.
+The only test-runner files in the repo are `vision-explorer2/frontend/src/lib/{yolo,tracker}.test.ts`. For everything on the XR path, verification means type-checking and running it on the headset; `tools/quest-probe/run-app.mjs` starts the app there over USB, prints its console and frame timing, and with `--research` shows research cards without any paid API call.
 
 ## Coding Conventions
 
@@ -268,18 +303,23 @@ Each project requires its own `.env` file (gitignored). Key vars:
 - **First detection request is slow**: YOLOv8 and DeepFace models download on first use.
 - **vision-explorer2 uses pnpm** (not npm like other Node.js projects in this repo).
 - **WebXR Raw Camera Access** (`camera-access` feature) is NOT available on Quest browser. Last tested 2026-12-06 on Quest Browser 158.0.0.21 (Chromium 158): `requestSession('immersive-ar', { requiredFeatures: ['camera-access'] })` rejects with `NotSupportedError: The specified session configuration is not supported` (browser log: `No runtimes supported the requested configuration`), and `chrome://flags` has no flag for it. In Feb 2026 (Horizon OS v85) the rejection was `Feature 'camera-access' is not supported for mode: immersive-ar` — the wording has changed, the outcome has not. `XRWebGLBinding.getCameraImage` and `XRView.camera` exist in the browser either way, so their presence proves nothing; only `requestSession` does. The `useXRCamera` hook auto-falls back to getUserMedia. Code is ready for when Meta ships it.
-- **Camera calibration IS available through getUserMedia** (found 2026-12-06, Browser 158; not yet used by the app). `track.getSettings()` on each Quest passthrough camera returns three non-standard fields: `lensCalibration` = `[fx, fy, cx, cy, skew]` in pixels (measured: ~864, ~864, ~640, ~638, 0 at 1280x1280), `lensRotation` (a `DOMPointReadOnly` used as a quaternion x/y/z/w) and `lensTranslation` (`DOMPointReadOnly`, metres from the headset centre; measured x = ±0.03 for the two cameras). Both are `DOMPointReadOnly`, so `JSON.stringify` prints them as `{}` — read `.x/.y/.z/.w`. That is the intrinsics-plus-pose data `camera-access` was wanted for. Two back cameras are listed, each 1280x1280 @ 30 fps max: `camera 1, facing back` is the left one, `camera 2, facing back` the right; `camera 0, facing front` is a virtual selfie camera, not passthrough.
+- **Camera calibration IS available through getUserMedia** (found 2026-12-06, Browser 158; the app's overlays are built on it, see Overlay Placement). `track.getSettings()` on each Quest passthrough camera returns three non-standard fields: `lensCalibration` = `[fx, fy, cx, cy, skew]` in pixels (measured: ~864, ~864, ~640, ~638, 0 at 1280x1280), `lensRotation` (a `DOMPointReadOnly` used as a quaternion x/y/z/w) and `lensTranslation` (`DOMPointReadOnly`, metres from the headset centre; measured x = ±0.03 for the two cameras). Both are `DOMPointReadOnly`, so `JSON.stringify` prints them as `{}` — read `.x/.y/.z/.w`. That is the intrinsics-plus-pose data `camera-access` was wanted for. Two back cameras are listed, each 1280x1280 @ 30 fps max: `camera 1, facing back` is the left one, `camera 2, facing back` the right; `camera 0, facing front` is a virtual selfie camera, not passthrough.
   - **Conventions** (checked 2026-12-06 against the headset's own calibration record, which agrees to 1e-7): `lensTranslation` `t` is the camera's position in the headset ("device") frame — x right, y up, z backward, origin about 6 cm behind the cameras. `lensRotation` is the device→camera rotation, as in Android's `LENS_POSE_ROTATION`. With `R` the ordinary rotation matrix of that quaternion: `p_cam = R · (p_device − t)` and `p_device = Rᵀ · p_cam + t`. The camera frame is x right, y down, z along the optical axis. Both cameras are pitched about 11° down from the device's forward axis. Reading the quaternion the other way round (camera→device) puts every overlay about 22° off vertically.
   - **The frames** are the centre 1552x1552 of the native 2328x1748 sensor image scaled by 0.8247, and appear undistorted (a long straight edge stayed straight within 0.4 px where the raw fisheye lens would bow it 13 px). The sensor is rolling-shutter (10.75 ms readout).
   - Opening a back camera by `deviceId` returns real passthrough frames outside an XR session too, and both cameras can be open at once.
   - **The device frame is WebXR `viewer` space** (end-to-end test, 2026-12-06): depth-map edges projected into the camera frames through `viewerPose.transform` and the formulas above landed on the real edges within 0.5° (about 8 px, one depth texel) in all six fits, with no extra offset. So pixel `(u, v)` is the world ray with origin `viewer · t` and direction `viewer_rot · Rᵀ · [(u − cx)/fx, (v − cy)/fy, 1]`.
   - **Frame lag:** a frame read with `drawImage(video)` shows what the head saw about 80 ms before the read, measured against the viewer poses handed to the XR frame callback (quartiles 60–87 ms over 38 frames, head turning at 15–80°/s). Against `requestVideoFrameCallback`'s `captureTime` the lag is about 50 ms. Part of it is prediction: `XRFrame.predictedDisplayTime` runs about 37 ms ahead of the callback timestamp. To place something found in a camera frame, keep a short history of viewer poses and use the one from ~80 ms before the read; at 30°/s, ignoring this costs about 36 px.
-- **WebXR depth sensing on Quest** (Browser 158): only `gpu-optimized` is granted, with `depthDataFormat` `unsigned-short`. `XRWebGLBinding.getDepthInformation(view)` gives a 320x320 `texture-array` (layer = `imageIndex`) whose `transform` and `projectionMatrix` equal the view's. Texel values are depth-buffer values, not metres: `z = depthNear / (1 − d)` with `depthNear` 0.1 and `depthFar` Infinity; `rawValueToMeters` is 1 and is not a usable scale. Texture row 0 is the bottom of the view. To read it on the CPU, `texelFetch` from a `sampler2DArray` into an RGBA8 framebuffer and `readPixels`.
+- **WebXR depth sensing on Quest** (Browser 158): only `gpu-optimized` is granted, with `depthDataFormat` `unsigned-short`. `XRWebGLBinding.getDepthInformation(view)` gives a 320x320 `texture-array` (layer = `imageIndex`) whose `transform` and `projectionMatrix` equal the view's. Texel values are depth-buffer values, not metres: `z = depthNear / (1 − d)` with `depthNear` 0.1 and `depthFar` Infinity; `rawValueToMeters` is 1 and is not a usable scale. Texture row 0 is the bottom of the view. To read it on the CPU, `texelFetch` from a `sampler2DArray` into an RGBA8 framebuffer and `readPixels` (`xr-mcp-app/src/passthrough/depthReader.ts`).
+- **three.js turns on real-world occlusion by itself** when a session has `depth-sensing` (r182: `WebXRManager` builds a depth mesh, `WebGLRenderer` draws it first). The app wants the depth data but not the occlusion — HUD panels would vanish behind a desk, and boxes placed on a surface would z-fight with it — so `useXRCamera` replaces `gl.xr.getDepthSensingMesh` with a function returning null. three.js also switches the session to the depth map's near/far (0.1 / Infinity).
+- **The Quest browser runs WebXR at 120 Hz** (`session.frameRate` 120, Browser 158), so a frame has 8.3 ms. Measured 2026-12-07 with detection and the frame sender running: the app's own work per frame is 3.4 ms median (11 ms at the 99th percentile), but only about 97 frames a second arrive — 13% of frames come late. The camera captures block the main thread between frames: `drawImage(video)` scaled to 640 px takes 12 ms (unscaled to 1280 px: 0.9 ms), `toDataURL` JPEG encoding 9 ms at 640 px and 27 ms at 1280 px. That is about 90 ms of every second, and it explains 40% of the late frames; the rest was not traced (React re-rendering the boxes on every detection result is the suspect). The depth readback is not the problem: `readPixels` of the 320x320 map takes 1 ms. Not yet tried: `canvas.toBlob` or `createImageBitmap` to move the encoding off the main thread.
+- **`GL_INVALID_OPERATION: ScopedTextureBinder::ctor` warnings** in the Quest browser log appear on plain page loads with a WebGL canvas, before any XR session. They are not caused by the depth readback.
 - **WebXR features granted in `immersive-ar`** (same test): `hit-test`, `anchors`, `plane-detection`, `mesh-detection`, `depth-sensing`, `hand-tracking`, `layers`, `bounded-floor`. Not granted: `camera-access`, `dom-overlay` ("not supported for mode"), `light-estimation` ("not permitted by permissions policy").
 
 ## Remote Debugging Quest 3 Browser
 
 Read JavaScript console logs from the Quest 3 browser directly via ADB + Chrome DevTools Protocol. Requires the Quest to be plugged in via USB.
+
+Ready-made scripts for all of this are in `tools/quest-probe/` (see its README): `start.sh` sets up the tunnels and serves the probe pages, `cdp.mjs` evaluates an expression in a headset tab, `capture.mjs` records camera frames with poses and depth, and `run-app.mjs <url> [seconds] [shotDir] [--research] [--unworn]` opens the app, presses Enter AR, prints the console, takes headset screenshots and reports frame timing. The microphone is never used: by default audio requests fail; with `--research` the page gets a silent microphone and a pretend voice socket, and one camera frame is answered with a stand-in `research-visible-objects` result built from Garvis's `/detect`. `--unworn` overrides the proximity sensor for the run and restores it. The scripts only drive tabs on their own origin, never whatever else is open in the headset's browser.
 
 ### Setup
 ```bash
@@ -328,6 +368,8 @@ ws.send(JSON.stringify({ id: 99, method: 'Runtime.evaluate', params: { expressio
 - To run without anyone wearing the headset: `adb shell am broadcast -a com.oculus.vrpowermanager.prox_close` overrides the proximity sensor (headset wakes, page becomes visible); `... -a com.oculus.vrpowermanager.automation_disable` restores it. Always restore afterwards
 - `adb exec-out screencap -p > shot.png` captures both eyes including passthrough (4128x2208), but returns 0 bytes while the headset is asleep. `Page.captureScreenshot` likewise hangs while the page is hidden
 - `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` work on page content, and `Browser.grantPermissions` (on the browser-level socket from `/json/version`) is accepted. Permission prompts themselves are not reachable — a pending prompt just leaves `requestSession` hanging
+- The app's "Enter AR" button is in the page before the 3D canvas has connected to the XR store; a click in that window fails with `not connected to three.js` (and `OfferSession promise was cancelled`). `run-app.mjs` waits for the canvas plus 3 s
+- `adb exec-out screencap` takes about 5 s per shot over USB; taking them with a blocking call holds back the console events of the script that is listening
 - Opening a URL remotely: `Page.navigate` on an existing tab works; `PUT /json/new` and `am start -a android.intent.action.VIEW` did not open a tab (Browser 158)
 - The headset loses tracking in a dark room or with something close in front of the lenses ("Finding position in room"). `requestSession` then hangs rather than rejecting
 - After one such hung request (2026-12-06), every later `requestSession` — AR or VR, with no features, from any tab — rejected with `NotSupportedError` (log: `Something went wrong initializing the session in the runtime`) even once tracking was back. Restarting the browser fixed it: `adb shell am force-stop com.oculus.browser`, then `adb shell monkey -p com.oculus.browser -c android.intent.category.LAUNCHER 1` (tabs are restored). The cause was not isolated

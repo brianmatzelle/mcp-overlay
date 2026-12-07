@@ -53,22 +53,30 @@ class VoicePipeline:
 
         self._running = False
 
-        # Latest camera frame (base64 JPEG) for vision research tool injection
+        # Latest camera frame (base64 JPEG) for vision research tool injection,
+        # and the id the client gave it (echoed back so the client knows which frame a result is about)
         self._latest_frame: str | None = None
+        self._latest_frame_id: int | None = None
 
     # Tools whose results should be sent to the client for 3D rendering
     _RENDERABLE_MCP_TOOLS = {"subway-arrivals", "citibike-status", "search-streams", "show-stream", "research-visible-objects"}
 
-    async def _send_mcp_tool_result(self, tool_name: str, content: list) -> None:
-        """Send an MCP tool result to the client for 3D rendering."""
+    async def _send_mcp_tool_result(self, tool_name: str, content: list, frame_id: int | None = None) -> None:
+        """Send an MCP tool result to the client for 3D rendering.
+
+        frame_id is the client's id of the camera frame the tool looked at, if it looked at one.
+        """
         if not self._running:
             return
         try:
-            await self.websocket.send_json({
+            message = {
                 "type": "mcp_tool_result",
                 "tool_name": tool_name,
                 "content": content,
-            })
+            }
+            if frame_id is not None:
+                message["frame_id"] = frame_id
+            await self.websocket.send_json(message)
         except Exception as e:
             print(f"Error sending MCP tool result: {e}")
 
@@ -78,10 +86,13 @@ class VoicePipeline:
 
         try:
             # Inject latest camera frame for vision research tool
+            frame_id = None
             if tool_name == "research-visible-objects":
                 if not self._latest_frame:
                     return json.dumps({"success": False, "error": "No camera frame available. Make sure camera is streaming."})
+                # Read both together: newer frames keep arriving while the tool runs
                 args["image_base64"] = self._latest_frame
+                frame_id = self._latest_frame_id
 
             # Check MCP bridge first
             bridge = get_bridge()
@@ -91,7 +102,7 @@ class VoicePipeline:
 
                 # Send renderable results to the client
                 if tool_name in self._RENDERABLE_MCP_TOOLS and content:
-                    await self._send_mcp_tool_result(tool_name, content)
+                    await self._send_mcp_tool_result(tool_name, content, frame_id)
 
                 # Return text content to Claude for spoken response
                 text_parts = [c.get("text", "") for c in content if c.get("type") == "text"]
@@ -168,6 +179,8 @@ class VoicePipeline:
             frame = data.get("frame")
             if frame:
                 self._latest_frame = frame
+                frame_id = data.get("frame_id")
+                self._latest_frame_id = frame_id if isinstance(frame_id, int) else None
                 if not hasattr(self, '_frame_log_count'):
                     self._frame_log_count = 0
                 self._frame_log_count += 1

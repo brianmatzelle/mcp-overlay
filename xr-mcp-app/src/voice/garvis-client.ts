@@ -19,7 +19,8 @@ export interface GarvisEvents {
   onListening?: (isListening: boolean) => void
   onSpeaking?: (isSpeaking: boolean) => void
   onStreamUrl?: (url: string) => void
-  onMCPToolResult?: (toolName: string, content: MCPToolResultContent[]) => void
+  /** `frameId`: id of the camera frame the tool looked at, when it looked at one */
+  onMCPToolResult?: (toolName: string, content: MCPToolResultContent[], frameId?: number) => void
 }
 
 export class GarvisClient {
@@ -225,6 +226,7 @@ export class GarvisClient {
         this.events.onMCPToolResult?.(
           message.tool_name as string,
           message.content as MCPToolResultContent[],
+          typeof message.frame_id === 'number' ? message.frame_id : undefined,
         )
         break
     }

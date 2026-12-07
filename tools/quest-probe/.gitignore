@@ -1,0 +1,8 @@
+# Captures show the room the headset is in, and the calibration record carries the device serial number.
+# None of it belongs in a public repo.
+out/
+device-calibration.json
+sensorservice.txt
+*.png
+*.jpg
+*.npy

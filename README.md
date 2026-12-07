@@ -32,7 +32,7 @@ XR Scene
 ├── VoiceIndicator3D      (status sphere: listening/thinking/speaking)
 ├── SubwayArrivals3D      (MCP tool result, voice-triggered)
 ├── CitiBikeStatus3D      (MCP tool result, voice-triggered)
-└── ObjectAnnotations3D   (gaze-anchored vision research results)
+└── ObjectAnnotations3D   (vision research results, a card above each object)
 ```
 
 ## Subprojects

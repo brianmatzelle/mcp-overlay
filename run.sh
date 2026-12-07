@@ -12,6 +12,9 @@ NC='\033[0m'
 
 PIDS=()
 
+# Show the Python servers' startup messages straight away, also when output goes to a file or pipe
+export PYTHONUNBUFFERED=1
+
 cleanup() {
     echo -e "\n${YELLOW}Shutting down...${NC}"
     for pid in "${PIDS[@]}"; do
@@ -49,6 +52,19 @@ echo -e "${GREEN}[4/6] Vision Research server on port 3004...${NC}"
 cd "$SCRIPT_DIR/vision-research-server"
 uv run uvicorn server:app --host 0.0.0.0 --port 3004 --reload &
 PIDS+=($!)
+
+# Garvis connects to the MCP servers once, at startup, and skips any that are not listening yet
+# (their tools then stay missing until Garvis restarts). So wait for all four first.
+wait_for_port() {
+    for _ in $(seq 1 120); do
+        (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+        sleep 0.5
+    done
+    echo -e "${YELLOW}Port $1 still not listening after 60s; Garvis will start without that server's tools.${NC}"
+}
+for port in 3001 3002 3003 3004; do
+    wait_for_port "$port"
+done
 
 # 5. Garvis server (port 8000)
 echo -e "${GREEN}[5/6] Garvis server on port 8000...${NC}"
